@@ -2,8 +2,16 @@
 // `--in-use-version`. Refuses when that would leave fewer than 2 versions or the version is unknown.
 //   prune-microvm-images.ts (--minor 8.5 | --image go) --in-use-version <v> [--dry-run]
 import { parseArgs } from 'node:util';
-import { DeleteMicrovmImageVersionCommand, LambdaMicrovmsClient, ListMicrovmImageVersionsCommand } from '@aws-sdk/client-lambda-microvms';
-import { accountOfRoleArn, imageArnFor, imageName } from './publish-microvm-image.ts';
+import {
+  DeleteMicrovmImageVersionCommand,
+  GetMicrovmImageCommand,
+  LambdaMicrovmsClient,
+  ListMicrovmImageVersionsCommand,
+} from '@aws-sdk/client-lambda-microvms';
+import { accountOfRoleArn, imageArnFor, imageName, type PublishDeps } from './publish-microvm-image.ts';
+
+export const DELETE_POLL_MS = 2_000;
+export const DELETE_TIMEOUT_MS = 5 * 60_000;
 
 export interface VersionInfo { imageVersion: string; createdAt?: Date | string; state?: string }
 
@@ -19,6 +27,22 @@ export function planPrune(versions: VersionInfo[], inUse: string): string[] {
   const remainingGood = good.filter((v) => !doomed.includes(v.imageVersion)).length;
   if (remainingGood < 2) throw new Error(`refusing: pruning would leave ${remainingGood} successful version(s), need at least 2`);
   return doomed;
+}
+
+/**
+ * Deletes the versions one at a time. Each delete leaves the image UPDATING for a few seconds and Lambda refuses
+ * another delete meanwhile, so it waits before each one (which also covers an update already running).
+ */
+export async function deleteVersions(imageIdentifier: string, doomed: string[], deps: Omit<PublishDeps, 'upload'>): Promise<void> {
+  for (const imageVersion of doomed) {
+    const deadline = deps.now() + DELETE_TIMEOUT_MS;
+    while ((await deps.client.send(new GetMicrovmImageCommand({ imageIdentifier }))).state === 'UPDATING') {
+      if (deps.now() >= deadline) throw new Error(`image still UPDATING after 5 minutes, version ${imageVersion} not deleted`);
+      await deps.sleep(DELETE_POLL_MS);
+    }
+    await deps.client.send(new DeleteMicrovmImageVersionCommand({ imageIdentifier, imageVersion }));
+    deps.log(`deleted ${imageVersion}`);
+  }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -43,7 +67,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const doomed = planPrune(all, values['in-use-version']);
     console.log(`${name}: ${all.length} versions, deleting ${doomed.length}: ${doomed.join(', ') || '(none)'}`);
     if (!values['dry-run']) {
-      for (const imageVersion of doomed) await client.send(new DeleteMicrovmImageVersionCommand({ imageIdentifier: identifier, imageVersion }));
+      await deleteVersions(identifier, doomed, {
+        client,
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        now: () => Date.now(),
+        log: (l) => console.log(l),
+      });
     }
   } catch (e) {
     console.error((e as Error).message);
