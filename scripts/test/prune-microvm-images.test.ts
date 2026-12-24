@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { planPrune } from '../prune-microvm-images.ts';
+import { DELETE_TIMEOUT_MS, deleteVersions, planPrune } from '../prune-microvm-images.ts';
 
 const v = (n: number) => ({ imageVersion: String(n), createdAt: new Date(n * 1000), state: 'SUCCESSFUL' });
 
@@ -21,5 +21,50 @@ describe('planPrune', () => {
   });
   it('refuses an unknown in-use version', () => {
     expect(() => planPrune([v(1), v(2), v(3)], '9')).toThrow(/not a SUCCESSFUL/);
+  });
+});
+
+/** Lambda's behaviour: a delete leaves the image UPDATING for a while, and a delete meanwhile is refused. */
+function fakeLambda(busyMs: number) {
+  let clock = 0;
+  let busyUntil = 0;
+  const deleted: string[] = [];
+  const updating = () => clock < busyUntil;
+  return {
+    deleted,
+    startUpdate: () => { busyUntil = clock + busyMs; },
+    deps: {
+      client: {
+        async send(command: any): Promise<any> {
+          if (command.constructor.name === 'GetMicrovmImageCommand') return { state: updating() ? 'UPDATING' : 'UPDATED' };
+          if (updating()) throw new Error('MicroVM Image is already in state: UPDATING');
+          deleted.push(command.input.imageVersion);
+          busyUntil = clock + busyMs;
+          return {};
+        },
+      },
+      sleep: async (ms: number) => { clock += ms; },
+      now: () => clock,
+      log: () => {},
+    },
+  };
+}
+
+describe('deleteVersions', () => {
+  it('deletes every version although each delete leaves the image UPDATING', async () => {
+    const lambda = fakeLambda(8_000);
+    await deleteVersions('arn:image', ['1.0', '2.0', '3.0'], lambda.deps);
+    expect(lambda.deleted).toEqual(['1.0', '2.0', '3.0']);
+  });
+  it('waits for an update already running before the first delete', async () => {
+    const lambda = fakeLambda(8_000);
+    lambda.startUpdate();
+    await deleteVersions('arn:image', ['1.0'], lambda.deps);
+    expect(lambda.deleted).toEqual(['1.0']);
+  });
+  it('gives up when the image stays UPDATING past the timeout', async () => {
+    const lambda = fakeLambda(DELETE_TIMEOUT_MS * 2);
+    await expect(deleteVersions('arn:image', ['1.0', '2.0'], lambda.deps)).rejects.toThrow(/still UPDATING.*2\.0/);
+    expect(lambda.deleted).toEqual(['1.0']);
   });
 });
